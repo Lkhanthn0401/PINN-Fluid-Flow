@@ -25,6 +25,7 @@ Training drives all the terms to zero, so the network becomes a smooth, mesh-fre
 | **1. Poiseuille channel** | flow between two plates, driven by a pressure drop | exact analytical solution |
 | **2. Lid-driven cavity, Re = 100** | the standard CFD test: a box whose top wall slides and drives a vortex | own CFD solver, validated against Ghia et al. (1982) |
 | **3. Inverse problem** | the same cavity, but with the **viscosity unknown**: learn it from 200 noisy velocity samples (1% noise), starting from a wrong guess 5× too large | true ν = 0.01 |
+| **4. Flow through a cylinder array** | the geometry on the Challenge cover image: a periodic, staggered array of cylinders, like a tube bank or porous rock | own CFD solver (grid-converged) |
 
 ## Data and preprocessing
 
@@ -46,7 +47,8 @@ Official results are from the **MATLAB** implementation (Deep Learning Toolbox, 
 | Cavity, fixed weights | **21.6%** velocity error vs CFD | 1,893 s | 11.1% |
 | Cavity, adaptive weights | **14.4%** velocity error vs CFD | 1,622 s | 9.4% |
 | Inverse problem (viscosity) | ν found = **0.00852** (true 0.0100, **14.8% error**); flow error **4.7%** | 2,406 s | ν = 0.0082 (18% error) |
-| CFD solver (reference) | matches Ghia within 0.003 (u), 0.007 (v) | **5.1 s** | 6.4 s |
+| Cylinder array vs CFD | **5.10%** velocity error; superficial velocity 0.330 vs CFD 0.350 | 3,985 s | 5.1% |
+| CFD solver (reference) | cavity: matches Ghia within 0.003 (u), 0.007 (v); cylinders: 10,162 steps | **5.1 s** (cavity), **14.7 s** (cylinders) | 6.4 s |
 
 Once trained, the PINN evaluates the whole 81 × 81 flow field in **0.28 s**.
 
@@ -57,7 +59,24 @@ Once trained, the PINN evaluates the whole 81 × 81 flow field in **0.28 s**.
 - **The PINN finds the right flow structure**, including the main vortex near (0.62, 0.74) and the small secondary eddy in the bottom-right corner. The remaining error is concentrated at the **two top corners**, where the lid's velocity jumps from 1 to 0. That's a mathematical singularity, which a smooth network can't represent exactly.
 - **For a single forward problem, traditional CFD is far faster:** 5 s against about 27 minutes, and more accurate. A PINN pays off when you need what CFD can't easily give: **inverse problems** (finding unknown parameters from measurements), **mesh-free** solutions on awkward geometries, or a trained model that evaluates the flow anywhere in a fraction of a second.
 - **The inverse problem works, and was still improving when training stopped.** Starting from a guess 5× too large (ν = 0.05), the network learned ν = 0.00852 from just 200 noisy measurements, within 15% of the true 0.01 (Reynolds number 117 instead of 100). The learned viscosity undershoots to about 0.0084 around iteration 6,000, then climbs back towards the true value (0.00839 → 0.00845 → 0.00852 over the last 500 iterations). Longer training or L-BFGS should close the remaining gap. The sparse data also helped the flow field itself: **4.7% error**, the best of all the cavity runs.
-- **MATLAB vs Python:** for the forward problems, the MATLAB errors are about 1.5–3× higher (the inverse problem did better in MATLAB). The most likely cause is the L-BFGS stage. MATLAB's network trains in single precision, where L-BFGS's line search tends to stop early. Random initialisation also differs between the two. Double-precision training is the obvious next experiment.
+- **The cylinder array is the best forward result: 5.1% in both MATLAB and Python.** The periodic Fourier-feature inputs build the repeating geometry into the network, so it only has to learn the flow inside one cell. That suggests encoding known structure into the network matters more than training longer.
+- **MATLAB vs Python:** for the cavity and channel, the MATLAB errors are about 1.5–3× higher (the inverse problem did better in MATLAB, and the cylinder array matched exactly). The most likely cause is the L-BFGS stage. MATLAB's network trains in single precision, where L-BFGS's line search tends to stop early. Random initialisation also differs between the two. Double-precision training is the obvious next experiment.
+
+## Case 4: flow through a periodic cylinder array
+
+![Cylinder array](figures/pinn_cylinders.png)
+
+This case matches the Challenge's cover image. Fluid is driven through a staggered array of cylinders (radius 0.9, cell 8 × 4) by a pressure gradient, modelled as a body force G. The array repeats forever in x and y.
+
+**New techniques:**
+- **Exact periodicity with Fourier features.** The network never sees x and y directly, only cos/sin(2πkx/L) and cos/sin(2πky/H) for k = 1, 2. Its output is therefore periodic **by construction**, so no loss term is needed for the periodic boundaries (Wang et al. 2023, sec. 4.1).
+- **Physics only where the fluid is.** Collocation points are sampled outside the cylinders, and no-slip is imposed on 120 points around each cylinder surface.
+
+**Reference CFD** (`cfd_cylinders.m`):
+- **Method:** finite differences, FFT pressure projection, and Brinkman penalisation for the solid cylinders.
+- **Grid convergence:** the superficial velocity is 0.3654, 0.3538 and 0.3496 on the 128, 192 and 256-wide grids. The 256 × 128 reference is within about 2% of the grid-converged value.
+
+**Result:** the PINN reproduces the flow, including the jets squeezing between the cylinders and the slow wakes behind them, with **5.10% velocity error in MATLAB** (66 min training on a laptop CPU), exactly matching the Python reference. The flow rate (superficial velocity) is 0.330 against 0.350 for the CFD, about 5.5% low. The MATLAB CFD reproduced the Python reference flow rate exactly (0.3496). The largest errors sit on the cylinder flanks, where the velocity gradients are steepest.
 
 ## Two implementations
 
@@ -66,7 +85,7 @@ Once trained, the PINN evaluates the whole 81 × 81 flow field in **0.28 s**.
 | `matlab/` | **Competition deliverable:** Deep Learning Toolbox (`dlnetwork`, `dlarray`, `dlgradient`, `adamupdate`, `lbfgsupdate`) | run in MATLAB; produces the official results above |
 | `python/` | PyTorch reference used to check the formulation and produce the results above | run and verified |
 
-Both use the same equations, network sizes (5 × 50 tanh for the cavity, 4 × 40 for Poiseuille), collocation points, loss weighting and training schedule. **Expect the MATLAB numbers to be similar but not identical**, because of random initialisation and differences between the optimisers.
+Both use the same equations, network sizes (5 × 50 tanh for the cavity, 4 × 40 for Poiseuille, 5 × 64 for the cylinders), collocation points, loss weighting and training schedule. **Expect the MATLAB numbers to be similar but not identical**, because of random initialisation and differences between the optimisers.
 
 ## How to run (MATLAB R2023b or later, Deep Learning Toolbox)
 
@@ -77,6 +96,8 @@ cfd_cavity                % reference CFD + Ghia validation (seconds)
 pinn_poiseuille           % PINN vs exact solution
 pinn_cavity               % PINN vs CFD: fixed vs adaptive weights (longest step)
 pinn_inverse_viscosity    % learn the unknown viscosity
+cfd_cylinders             % cylinder-array reference CFD
+pinn_cylinders            % PINN for the cylinder array (cover-image geometry)
 ```
 
 Python reference: `pip install torch numpy scipy matplotlib`, then `python python/cfd_cavity.py`, `python python/pinn.py cavity_adaptive` (also `poiseuille`, `cavity_fixed`, `cavity_inverse`) and `python python/make_figures.py`.
@@ -90,6 +111,9 @@ Python reference: `pip install torch numpy scipy matplotlib`, then `python pytho
 │   ├── pinn_poiseuille.m          case 1
 │   ├── pinn_cavity.m              case 2 (fixed vs adaptive weights, plots, CFD comparison)
 │   ├── pinn_inverse_viscosity.m   case 3
+│   ├── cfd_cylinders.m            cylinder-array CFD (Brinkman penalisation, FFT projection)
+│   ├── pinn_cylinders.m           case 4 (Fourier-feature periodic PINN)
+│   ├── periodicFeatures.m         exact-periodicity input embedding
 │   ├── trainCavity.m              training loop (Adam + L-BFGS, adaptive weights, inverse option)
 │   ├── nsResidual.m               Navier–Stokes residuals with dlgradient
 │   ├── createPINN.m  predictUVP.m  gradNorm.m
